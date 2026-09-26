@@ -1,0 +1,209 @@
+Index: FFmpeg/libavcodec/bsf/dovi_rpu.c
+===================================================================
+--- FFmpeg.orig/libavcodec/bsf/dovi_rpu.c
++++ FFmpeg/libavcodec/bsf/dovi_rpu.c
+@@ -40,8 +40,108 @@ typedef struct DoviRpuContext {
+ 
+     int strip;
+     int compression;
++    int convert;
++    int converting;
+ } DoviRpuContext;
+ 
++enum DoviConvertMode {
++    DOVI_CONVERT_NONE = 0,
++    DOVI_CONVERT_P81  = 1,
++};
++
++/* NLQ parameters of a MEL (minimal enhancement layer): the EL carries no residual. */
++static int dovi_nlq_is_mel(const AVDOVIRpuDataHeader *hdr, const AVDOVIDataMapping *mapping)
++{
++    const uint64_t one = 1ULL << hdr->coef_log2_denom;
++
++    for (int c = 0; c < 3; c++) {
++        const AVDOVINLQParams *nlq = &mapping->nlq[c];
++        if (nlq->nlq_offset || nlq->vdr_in_max != one ||
++            nlq->linear_deadzone_slope || nlq->linear_deadzone_threshold)
++            return 0;
++    }
++    return 1;
++}
++
++/**
++ * Rewrite a profile 7 RPU as profile 8.1, matching dovi_tool's
++ * "convert --mode 2": residual disabled, NLQ removed, single partition,
++ * profile 8.1 IPT matrices, and, for FEL sources only, no-op reshaping
++ * curves (a FEL base layer is a standalone HDR10 grade; its reshaping
++ * only makes sense together with the residual we are dropping).
++ */
++static int convert_rpu_to_p81(AVBSFContext *bsf, AVDOVIMetadata *metadata)
++{
++    static const int ycc_to_rgb[9]  = { 9574, 0, 13802, 9574, -1540, -5348, 9574, 17610, 0 };
++    static const int ycc_offset[3]  = { 16777216, 134217728, 134217728 };
++    static const int rgb_to_lms[9]  = { 7222, 8771, 390, 2654, 12430, 1300, 0, 422, 15962 };
++    AVDOVIRpuDataHeader *hdr     = av_dovi_get_header(metadata);
++    AVDOVIDataMapping   *mapping = av_dovi_get_mapping(metadata);
++    AVDOVIColorMetadata *color   = av_dovi_get_color(metadata);
++    int is_fel;
++
++    if (hdr->rpu_format & 0x700)
++        return 0; /* no profile-specific header fields to rewrite */
++
++    is_fel = mapping->nlq_method_idc != AV_DOVI_NLQ_NONE &&
++             !dovi_nlq_is_mel(hdr, mapping);
++
++    hdr->el_spatial_resampling_filter_flag = 0;
++    hdr->disable_residual_flag             = 1;
++
++    mapping->nlq_method_idc   = AV_DOVI_NLQ_NONE;
++    mapping->num_x_partitions = 1;
++    mapping->num_y_partitions = 1;
++    memset(mapping->nlq, 0, sizeof(mapping->nlq));
++    memset(mapping->nlq_pivots, 0, sizeof(mapping->nlq_pivots));
++
++    if (is_fel) {
++        if (hdr->coef_data_type != 0 /* RPU_COEFF_FIXED */) {
++            av_log(bsf, AV_LOG_ERROR, "Cannot convert FEL RPU with floating-point "
++                   "coefficients to profile 8.1.\n");
++            return AVERROR_PATCHWELCOME;
++        }
++        for (int c = 0; c < 3; c++) {
++            AVDOVIReshapingCurve *curve = &mapping->curves[c];
++            memset(curve, 0, sizeof(*curve));
++            curve->num_pivots     = 2;
++            curve->pivots[0]      = 0;
++            curve->pivots[1]      = (1 << hdr->bl_bit_depth) - 1;
++            curve->mapping_idc[0] = AV_DOVI_MAPPING_POLYNOMIAL;
++            curve->poly_order[0]  = 1;
++            curve->poly_coef[0][1] = 1LL << hdr->coef_log2_denom; /* y = x */
++        }
++    }
++
++    /* Only touch DM data that is actually signalled; the default colour
++     * metadata means "not present" to ff_dovi_rpu_generate(). */
++    if (metadata->num_ext_blocks ||
++        memcmp(color, &ff_dovi_color_default, sizeof(*color))) {
++        for (int i = 0; i < 9; i++) {
++            color->ycc_to_rgb_matrix[i] = av_make_q(ycc_to_rgb[i], 1 << 13);
++            color->rgb_to_lms_matrix[i] = av_make_q(rgb_to_lms[i], 1 << 14);
++        }
++        for (int i = 0; i < 3; i++)
++            color->ycc_to_rgb_offset[i] = av_make_q(ycc_offset[i], 1 << 28);
++        color->signal_color_space = 0;
++    }
++
++    /* The RPU parser stores static ext blocks (L6, L254) ahead of dynamic
++     * ones; restore the ascending level order used by the source and by
++     * dovi_tool so the rewritten RPU matches them bit for bit. */
++    for (int i = 1; i < metadata->num_ext_blocks; i++) {
++        for (int j = i; j > 0; j--) {
++            AVDOVIDmData *a = av_dovi_get_ext(metadata, j - 1);
++            AVDOVIDmData *b = av_dovi_get_ext(metadata, j);
++            if (a->level <= b->level)
++                break;
++            FFSWAP(AVDOVIDmData, *a, *b);
++        }
++    }
++
++    return 0;
++}
++
+ static int update_rpu(AVBSFContext *bsf, const AVPacket *pkt, int flags,
+                       const uint8_t *rpu, size_t rpu_size,
+                       uint8_t **out_rpu, int *out_size)
+@@ -66,6 +166,14 @@ static int update_rpu(AVBSFContext *bsf, const AVPacket *pkt, int flags,
+         return ret;
+     }
+ 
++    if (s->converting) {
++        ret = convert_rpu_to_p81(bsf, metadata);
++        if (ret < 0) {
++            av_free(metadata);
++            return ret;
++        }
++    }
++
+     if (pkt && !(pkt->flags & AV_PKT_FLAG_KEY))
+         flags |= FF_DOVI_COMPRESS_RPU;
+     ret = ff_dovi_rpu_generate(&s->enc, metadata, flags, out_rpu, out_size);
+@@ -80,10 +188,20 @@ static int dovi_rpu_update_fragment_hevc(AVBSFContext *bsf, AVPacket *pkt,
+                                          CodedBitstreamFragment *au)
+ {
+     DoviRpuContext *s = bsf->priv_data;
+-    CodedBitstreamUnit *nal = au->nb_units ? &au->units[au->nb_units - 1] : NULL;
++    CodedBitstreamUnit *nal;
+     uint8_t *rpu = NULL;
+     int rpu_size, ret;
+ 
++    /* Profile 8 has no enhancement layer: drop every EL NAL in the AU. */
++    if (s->converting) {
++        for (int i = au->nb_units - 1; i >= 0; i--) {
++            if (au->units[i].type == HEVC_NAL_UNSPEC63)
++                ff_cbs_delete_unit(au, i);
++        }
++    }
++
++    nal = au->nb_units ? &au->units[au->nb_units - 1] : NULL;
++
+     // HEVC_NAL_UNSPEC62 is Dolby Vision PRU and HEVC_NAL_UNSPEC63 is Dolby Vision EL
+     if (!nal || (nal->type != HEVC_NAL_UNSPEC62 && nal->type != HEVC_NAL_UNSPEC63))
+         return 0;
+@@ -201,6 +319,11 @@ static int dovi_rpu_init(AVBSFContext *bsf)
+         return AVERROR(EINVAL);
+     }
+ 
++    if (s->strip && s->convert) {
++        av_log(bsf, AV_LOG_ERROR, "'strip' and 'convert' are mutually exclusive.\n");
++        return AVERROR(EINVAL);
++    }
++
+     if (s->strip) {
+         av_packet_side_data_remove(bsf->par_out->coded_side_data,
+                                    &bsf->par_out->nb_coded_side_data,
+@@ -216,15 +339,35 @@ static int dovi_rpu_init(AVBSFContext *bsf)
+             cfg = (AVDOVIDecoderConfigurationRecord *) sd->data;
+             s->dec.cfg = *cfg;
+ 
++            if (s->convert == DOVI_CONVERT_P81) {
++                if (cfg->dv_profile == 7) {
++                    /* BL signal compatibility 6 (Blu-ray HDR10) -> 1 (HDR10) */
++                    cfg->dv_profile       = 8;
++                    cfg->el_present_flag  = 0;
++                    cfg->bl_present_flag  = 1;
++                    cfg->rpu_present_flag = 1;
++                    cfg->dv_bl_signal_compatibility_id = 1;
++                    s->converting = 1;
++                } else {
++                    av_log(bsf, AV_LOG_WARNING, "convert=p81 requested for Dolby "
++                           "Vision profile %d; passing through unchanged.\n",
++                           cfg->dv_profile);
++                }
++            }
++
+             /* Update configuration record before setting to enc ctx */
+             cfg->dv_md_compression = s->compression;
+-            if (s->compression && s->dec.cfg.dv_profile < 8) {
++            if (s->compression && cfg->dv_profile < 8) {
+                 av_log(bsf, AV_LOG_ERROR, "Invalid compression level %d for "
+                        "Dolby Vision profile %d.\n", s->compression, s->dec.cfg.dv_profile);
+                 return AVERROR(EINVAL);
+             }
+ 
+             s->enc.cfg = *cfg;
++        } else if (s->convert) {
++            av_log(bsf, AV_LOG_ERROR, "convert requires a Dolby Vision "
++                   "configuration record on the input stream.\n");
++            return AVERROR(EINVAL);
+         } else {
+             av_log(bsf, AV_LOG_WARNING, "No Dolby Vision configuration record "
+                    "found? Generating one, but results may be invalid.\n");
+@@ -264,6 +407,9 @@ static const AVOption dovi_rpu_options[] = {
+         { "none",       "Don't compress metadata",      0, AV_OPT_TYPE_CONST, {.i64 = 0},                            .flags = FLAGS, .unit = "compression" },
+         { "limited",    "Limited metadata compression", 0, AV_OPT_TYPE_CONST, {.i64 = AV_DOVI_COMPRESSION_LIMITED},  .flags = FLAGS, .unit = "compression" },
+         { "extended",   "Extended metadata compression",0, AV_OPT_TYPE_CONST, {.i64 = AV_DOVI_COMPRESSION_EXTENDED}, .flags = FLAGS, .unit = "compression" },
++    { "convert",        "Convert Dolby Vision profile", OFFSET(convert),     AV_OPT_TYPE_INT,   { .i64 = DOVI_CONVERT_NONE }, DOVI_CONVERT_NONE, DOVI_CONVERT_P81, FLAGS, .unit = "convert" },
++        { "none",       "No conversion",                0, AV_OPT_TYPE_CONST, {.i64 = DOVI_CONVERT_NONE}, .flags = FLAGS, .unit = "convert" },
++        { "p81",        "Profile 7 to 8.1 (drop EL, rewrite RPU)", 0, AV_OPT_TYPE_CONST, {.i64 = DOVI_CONVERT_P81}, .flags = FLAGS, .unit = "convert" },
+     { NULL }
+ };
+ 

@@ -1,0 +1,69 @@
+# sjwheel: kaniko-compatible build of the jellyfin-ffmpeg7 .deb (Debian trixie, amd64).
+#
+# Upstream's ./build renders Dockerfile.in, builds an environment image and then
+# *runs* docker-build.sh in a container. Kaniko (Tekton) can't run containers, so
+# this renders Dockerfile.in the same way (Dockerfile.make, DISTRO=debian:trixie
+# GCC_VER=14 LLVM_VER=19 LLVMSPIRVLIB_VER=19 ARCH=amd64), runs docker-build.sh as
+# a build step, and ships only the resulting .deb files in a scratch image:
+#
+#   harbor.sjwheel.net/jellyfin/jellyfin-ffmpeg-deb:<commit>  ->  /jellyfin-ffmpeg7_<ver>_amd64.deb
+#
+# Note: upstream's `./build` regenerates and then deletes ./Dockerfile; don't use it on this branch.
+FROM debian:trixie AS build
+
+# Docker build arguments
+ARG SOURCE_DIR=/ffmpeg
+ARG ARTIFACT_DIR=/dist
+
+# Docker run environment
+ENV DEB_BUILD_OPTIONS=noddebs
+ENV DEBIAN_FRONTEND=noninteractive
+ENV ARCH=amd64
+ENV GCC_VER=14
+ENV LLVM_VER=19
+ENV LLVMSPIRVLIB_VER=19
+ENV SOURCE_DIR=/ffmpeg
+ENV ARTIFACT_DIR=/dist
+ENV TARGET_DIR=/usr/lib/jellyfin-ffmpeg
+ENV DPKG_INSTALL_LIST=${SOURCE_DIR}/debian/jellyfin-ffmpeg7.install
+ENV PATH=${TARGET_DIR}/bin:${PATH}
+ENV PKG_CONFIG_PATH=${TARGET_DIR}/lib/pkgconfig:${PKG_CONFIG_PATH}
+ENV LD_LIBRARY_PATH=${TARGET_DIR}/lib:${TARGET_DIR}/lib/mfx:${TARGET_DIR}/lib/xorg:${LD_LIBRARY_PATH}
+ENV LDFLAGS="-Wl,-rpath=${TARGET_DIR}/lib -L${TARGET_DIR}/lib -lm"
+ENV CXXFLAGS="-I${TARGET_DIR}/include $CXXFLAGS"
+ENV CPPFLAGS="-I${TARGET_DIR}/include $CPPFLAGS"
+ENV CFLAGS="-I${TARGET_DIR}/include $CFLAGS"
+ENV CMAKE_POLICY_VERSION_MINIMUM="3.5"
+
+# Prepare Debian build environment
+RUN apt-get update \
+ && apt-get dist-upgrade -y \
+ && apt-get install -y apt-transport-https \
+    curl ninja-build debhelper gnupg wget devscripts \ 
+    mmv equivs git nasm pkg-config subversion dh-autoreconf \
+    libpciaccess-dev libwayland-dev libx11-dev libx11-xcb-dev \
+    libxcb-dri2-0-dev libxcb-dri3-dev libxcb-present-dev \
+    libxcb-shm0-dev libxcb-sync-dev libxshmfence-dev libxext-dev \ 
+    libxfixes-dev libxcb1-dev libxrandr-dev libzstd-dev \ 
+    libelf-dev python3-pip zip unzip tar flex bison gperf ragel \
+ && apt-get clean autoclean -y \
+ && apt-get autoremove -y
+
+# Install newer tools from pip3
+RUN pip3 install $(pip3 help install | grep -o "\-\-break-system-packages") --ignore-installed pip \
+ && pip3 install $(pip3 help install | grep -o "\-\-break-system-packages") meson cmake mako jinja2 pyyaml
+
+# Avoids timeouts when using git and disable the detachedHead advice
+RUN git config --global http.postbuffer 524288000 \
+ && git config --global advice.detachedHead false
+
+# Link to docker-build script
+RUN ln -sf ${SOURCE_DIR}/docker-build.sh /docker-build.sh
+
+
+COPY . ${SOURCE_DIR}/
+
+RUN /docker-build.sh
+
+FROM scratch
+COPY --from=build /dist/deb/ /
