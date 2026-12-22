@@ -58,9 +58,12 @@ RUN ln -sf ${SOURCE_DIR}/docker-build.sh /docker-build.sh
 COPY . ${SOURCE_DIR}/
 
 # IPv6-only cluster: ftpmirror.gnu.org randomly redirects to broken IPv6 mirrors; use kernel.org.
-# gitlab.freedesktop.org/mesa/libdrm was moved to mesa/drm (404 on old archive URL); use dri.freedesktop.org release tarball.
+# gitlab.freedesktop.org/mesa/libdrm moved (404) and nyanmisaka/mesa archives intermittently 503/404 on GitLab;
+# use official dri.freedesktop.org and archive.mesa3d.org release tarballs instead.
 RUN sed -i 's|https://ftpmirror.gnu.org/gnu/|https://mirrors.kernel.org/gnu/|g' ${SOURCE_DIR}/docker-build.sh \
- && sed -i 's|https://gitlab.freedesktop.org/mesa/libdrm/-/archive/${libdrm_ver}/libdrm-${libdrm_ver}.tar.gz|https://dri.freedesktop.org/libdrm/${libdrm_ver}.tar.xz|g; s|meson setup libdrm-${libdrm_ver} drm_build|meson setup ${libdrm_ver} drm_build|g' ${SOURCE_DIR}/docker-build.sh
+ && sed -i 's|https://gitlab.freedesktop.org/mesa/libdrm/-/archive/${libdrm_ver}/libdrm-${libdrm_ver}.tar.gz|https://dri.freedesktop.org/libdrm/${libdrm_ver}.tar.xz|g; s|meson setup libdrm-${libdrm_ver} drm_build|meson setup ${libdrm_ver} drm_build|g' ${SOURCE_DIR}/docker-build.sh \
+ && sed -i 's|mesa_ver="26.0-backport"|mesa_ver="26.0.8"|g; s|https://gitlab.freedesktop.org/nyanmisaka/mesa/-/archive/${mesa_ver}/mesa-${mesa_ver}.tar.gz|https://archive.mesa3d.org/mesa-${mesa_ver}.tar.xz|g' ${SOURCE_DIR}/docker-build.sh \
+ && sed -i 's|wget ${fdk_aac_link}|wget --tries=10 --waitretry=5 ${fdk_aac_link}|g' ${SOURCE_DIR}/docker-build.sh
 
 RUN /docker-build.sh
 
