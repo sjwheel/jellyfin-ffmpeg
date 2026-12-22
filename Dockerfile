@@ -58,7 +58,9 @@ RUN ln -sf ${SOURCE_DIR}/docker-build.sh /docker-build.sh
 COPY . ${SOURCE_DIR}/
 
 # IPv6-only cluster: ftpmirror.gnu.org randomly redirects to broken IPv6 mirrors; use kernel.org.
-RUN sed -i 's|https://ftpmirror.gnu.org/gnu/|https://mirrors.kernel.org/gnu/|g' ${SOURCE_DIR}/docker-build.sh
+# gitlab.freedesktop.org/mesa/libdrm was moved to mesa/drm (404 on old archive URL); use dri.freedesktop.org release tarball.
+RUN sed -i 's|https://ftpmirror.gnu.org/gnu/|https://mirrors.kernel.org/gnu/|g' ${SOURCE_DIR}/docker-build.sh \
+ && sed -i 's|https://gitlab.freedesktop.org/mesa/libdrm/-/archive/${libdrm_ver}/libdrm-${libdrm_ver}.tar.gz|https://dri.freedesktop.org/libdrm/${libdrm_ver}.tar.xz|g; s|meson setup libdrm-${libdrm_ver} drm_build|meson setup ${libdrm_ver} drm_build|g' ${SOURCE_DIR}/docker-build.sh
 
 RUN /docker-build.sh
 
